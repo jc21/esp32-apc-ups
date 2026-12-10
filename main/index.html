@@ -1,0 +1,40 @@
+<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>APC UPS monitor</title>
+<style>body{font:15px system-ui;max-width:520px;margin:1em auto;padding:0 1em}fieldset{margin:1em 0}
+label{display:block;margin:.5em 0}input,select{width:100%;box-sizing:border-box;padding:.4em}
+#st{font-size:1.3em}.bad{color:#c00}.ok{color:#080}small{color:#666}</style></head><body>
+<h2>APC UPS monitor</h2>
+<div id="st">…</div><small id="meta"></small>
+<form id="f">
+<fieldset><legend>WiFi</legend>
+<label>SSID<input name="ssid"></label>
+<label>Password <small>(blank = keep)</small><input name="wifi_pass" type="password"></label></fieldset>
+<fieldset><legend>Webhook <small>(POST JSON; blank = off)</small></legend>
+<label>URL<input name="webhook_url" placeholder="https://…"></label></fieldset>
+<fieldset><legend>MQTT <small>(blank = off)</small></legend>
+<label>Broker URI<input name="mqtt_uri" placeholder="mqtt://192.168.1.10:1883"></label>
+<label>User<input name="mqtt_user"></label>
+<label>Password <small>(blank = keep)</small><input name="mqtt_pass" type="password"></label>
+<label>Topic prefix<input name="mqtt_topic"></label></fieldset>
+<fieldset><legend>Relay <small>(on while running on battery)</small></legend>
+<label>GPIO <small>(-1 = off)</small><input name="relay_gpio" type="number" min="-1" max="48"></label>
+<label>Active level<select name="relay_active_high"><option value="1">High</option><option value="0">Low</option></select></label></fieldset>
+<fieldset><legend>Web login <small>(user: admin)</small></legend>
+<label>New password <small>(blank = keep)</small><input name="web_pass" type="password"></label></fieldset>
+<button>Save &amp; reboot</button> <button type="button" id="t">Send test event</button>
+</form>
+<script>
+const $=s=>document.querySelector(s),f=$('#f');
+fetch('/api/config').then(r=>r.json()).then(c=>{for(const k in c)if(f[k])f[k].value=c[k]});
+f.onsubmit=async e=>{e.preventDefault();const o={};
+ for(const el of f.elements)if(el.name)o[el.name]=el.type=='number'||el.name=='relay_active_high'?+el.value:el.value;
+ const r=await fetch('/api/config',{method:'POST',body:JSON.stringify(o)});
+ alert(r.ok?'Saved. Device is rebooting.':'Error: '+await r.text())};
+$('#t').onclick=()=>fetch('/api/test',{method:'POST'});
+async function tick(){try{const s=await (await fetch('/api/status')).json();
+ $('#st').innerHTML=!s.usb?'<span class=bad>UPS not connected (USB)</span>':
+  (s.on_battery?'<span class=bad>ON BATTERY</span>':'<span class=ok>Mains OK</span>')+
+  ' &middot; '+(s.battery_pct??'?')+'%'+(s.runtime_s!=null?' &middot; '+Math.round(s.runtime_s/60)+' min left':'')+(s.low_battery?' <span class=bad>LOW</span>':'');
+ $('#meta').textContent='IP '+s.ip}catch(e){$('#st').textContent='offline'}}
+tick();setInterval(tick,2000);
+</script></body></html>

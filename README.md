@@ -1,0 +1,134 @@
+# APC UPS → ESP32-S3 monitor
+
+A small ESP32-S3 gadget that plugs into the USB port of an **APC Back-UPS BX1600MI-AZ**, joins your WiFi, and:
+
+- shows battery %, estimated runtime and "on mains / on battery" on a web page
+- does something when the power goes out, comes back, or the battery gets low:
+  call a **webhook**, publish to **MQTT**, and/or switch a **relay** (any combination, set in the web page)
+
+> **Status:** the firmware builds cleanly, but it has not yet been run against a real UPS.
+> Expect to do a first-run check (step 7). If something looks off, the serial log tells you exactly what the UPS reported.
+
+---
+
+## 1. What to buy
+
+| Part | Exactly what | Notes |
+|---|---|---|
+| UPS | **APC Back-UPS BX1600MI-AZ** | It has a square **USB-B** data port on the back. Other APC Back-UPS models with a USB data port probably work (they use the same USB "HID power device" protocol) but only this one is what the project targets. |
+| Board | **ESP32-S3-DevKitC-1** (Espressif), any memory variant (N8R2, N16R8 …) | It must be an **S3** (or S2). The classic ESP32, C3 and C6 **cannot** talk to a UPS: they have no USB host. It must have **two USB-C ports** labelled `UART` and `USB`. Single-port S3 boards make debugging painful; avoid them. Clones are fine if they have the same two ports. |
+| Cable 1 | **USB-A → USB-B** printer-style cable | Comes in the UPS box. Goes UPS ⇄ adapter below. |
+| Adapter | **USB-C male → USB-A female** "OTG" adapter (data-capable, not charge-only) | Plugs into the board's **`USB`** port; the Cable 1 plugs into it. |
+| Cable 2 | **USB-C → USB-A (or C)** *data* cable | Mac ⇄ board's **`UART`** port, for flashing. Many cheap cables are charge-only: if the Mac doesn't see the board, swap cable. |
+| Charger | Any 5 V USB phone charger + cable | Powers the board **from the UPS** so it keeps running in an outage. |
+| *(optional)* Relay | 5 V relay module with **3.3 V-compatible input**, opto-isolated | Only if you want a relay action. See the safety note in step 8. |
+
+### Hardware mods
+**None are expected.** Do not cut or solder anything first. Try it as-is.
+
+Only if the UPS is never detected (step 7) and you have checked the cables: the board has a **USB-OTG solder bridge** on the back
+(see the DevKitC-1 user guide, "USB-OTG") that sends 5 V from the `UART` port to the `USB` port's VBUS. Closing it makes the board
+supply 5 V to the UPS port. The UPS is self-powered so this normally isn't needed.
+Only do this with the board powered via the `UART` port.
+
+## 2. Wiring
+
+```
+ UPS (USB-B port) ──USB-A→B cable──► [USB-C→A-female adapter] ──► board port "USB"
+ UPS (battery-backed outlet) ──► phone charger ──USB-C cable──► board port "UART"
+```
+
+- Use a **battery-backed** outlet on the UPS (not a surge-only one) for the charger, otherwise the board dies when the power does.
+- Only one thing can read the UPS's USB port at a time: if another computer is running NUT, PowerChute, etc. on it, unplug that first.
+
+## 3. Install the software (Mac, one time)
+
+You need [Homebrew](https://brew.sh). Then in Terminal:
+
+```bash
+brew install cmake ninja dfu-util python@3.12 git
+mkdir -p ~/esp && cd ~/esp
+git clone -b v5.4.2 --depth 1 --shallow-submodules --recursive https://github.com/espressif/esp-idf.git
+cd esp-idf
+PATH=/opt/homebrew/opt/python@3.12/libexec/bin:$PATH ./install.sh esp32s3
+```
+
+That downloads ESP-IDF (Espressif's toolkit) and takes a while. Python **3.12** matters: ESP-IDF's tools break on the newest Pythons.
+Windows/Linux: follow Espressif's [getting started guide](https://docs.espressif.com/projects/esp-idf/en/v5.4.2/esp32s3/get-started/) instead, then continue at step 4.
+
+## 4. Build
+
+Every new Terminal window, first run:
+
+```bash
+export PATH=/opt/homebrew/opt/python@3.12/libexec/bin:$PATH
+. ~/esp/esp-idf/export.sh
+```
+
+Then, in this project folder:
+
+```bash
+idf.py set-target esp32s3     # first time only
+idf.py build
+```
+
+The first build downloads one extra library (the USB HID driver) and takes a few minutes.
+
+## 5. Flash
+
+1. Plug the board's **`UART`** port into the Mac.
+2. Find its name: `ls /dev/cu.usbserial* /dev/cu.usbmodem*`
+3. Flash and open the log (replace the port):
+
+```bash
+idf.py -p /dev/cu.usbserial-XXXX flash monitor
+```
+
+Quit the log viewer with `Ctrl-]`. If flashing fails to connect: hold **BOOT**, tap **RESET**, release BOOT, retry.
+
+## 6. First-time setup (WiFi + actions)
+
+1. With no WiFi saved, the board creates a network **`APC-UPS-Setup`** (password `apc-ups-setup`). Join it from your phone/laptop.
+2. Open **http://192.168.4.1**. Log in as `admin` / `admin`.
+3. Enter your WiFi name and password. Fill in any actions you want (below). Set a new web password. **Save**: the board reboots and joins your WiFi.
+4. The log shows `got ip 192.168.x.x`. Open that address (or `http://apc-ups`) any time. If WiFi fails 5 times, the setup network comes back.
+
+### Actions: all optional, any combination
+Events: `on_battery`, `mains_restored`, `low_battery` (plus `test`, from the **Send test event** button).
+
+- **Webhook**: URL gets an HTTP POST of `{"event","usb","battery_pct","runtime_s","on_battery","low_battery","charging"}`.
+  Works directly with Home Assistant webhook automations, Node-RED, n8n, etc. Services that want their own format (Slack, Discord) need a small adapter in between.
+- **MQTT**: broker like `mqtt://192.168.1.10:1883`. Publishes each event to `<topic>/event` and keeps `<topic>/state` (retained) updated every 30 s and on every event.
+- **Relay**: pick a GPIO (e.g. `4`; the page rejects pins the board needs for itself). The pin is switched on while on battery and off again when mains returns. Wire the relay module's `IN`→that GPIO, `VCC`→`5V`, `GND`→`GND`.
+
+## 7. First check with the real UPS
+
+1. Plug in the UPS (adapter on the board's `USB` port) and watch the log (`idf.py -p PORT monitor`). You should see a hex dump of the
+   **HID report descriptor** followed by lines like:
+   ```
+   usage 0x66: id=0x.. type=3 ...   (battery %)
+   usage 0xD0: ...                  (AC present)
+   usage 0x45: ...                  (discharging)
+   ```
+2. Open the web page: it should show **Mains OK**, a battery % and minutes of runtime.
+3. **The real test**: pull the UPS's mains plug from the wall. Within ~3 seconds the page flips to **ON BATTERY** and your actions fire. Plug it back in for `mains_restored`.
+   (Pulling the plug is safe: that is what the UPS is for. Just don't do it with a critical load on it.)
+
+### Troubleshooting
+| Symptom | Try |
+|---|---|
+| Page says "UPS not connected (USB)" and the log shows nothing about HID | Check the adapter is in the **`USB`** port (not `UART`), cable 1 is firmly in the UPS's USB-B port, and the adapter isn't charge-only. Last resort: the USB-OTG solder bridge (step 1). |
+| Descriptor prints but no `usage 0x..` lines | Copy the log from `HID report descriptor` onwards and open an issue / send it over: the parser needs adjusting for your unit. |
+| Battery % shows but never flips to ON BATTERY | `usage 0xD0` or `0x45` is missing from the log: same as above. |
+| Mac doesn't see the board | Use a different USB-C data cable; use the `UART` port. |
+| Can't reach the page | Use the IP from the log; make sure your phone/laptop is on the same WiFi. |
+| Forgot the web password | Re-flash with `idf.py -p PORT erase-flash flash` (wipes all settings). |
+
+## 8. Safety
+- The relay output is a 3.3 V logic signal. **Do not wire mains voltage yourself** unless you are qualified to; use a certified, enclosed
+  relay/power-switch product and keep mains wiring away from the bare dev board.
+- The web login is plain HTTP with a simple password. Keep the device on your home LAN; don't expose it to the internet.
+
+## For developers
+Project notes and design decisions: [AGENTS.md](AGENTS.md). Host test of the descriptor parser (no hardware or ESP-IDF needed):
+`cc test/test_hidparse.c -o /tmp/t && /tmp/t`
