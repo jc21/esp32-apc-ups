@@ -10,6 +10,8 @@ A small ESP32-S3 gadget that plugs into the USB port of an **APC Back-UPS BX1600
 > and `on_battery` / `mains_restored` events arrive when the mains plug is pulled and restored.
 > The webhook and relay actions are built but not yet tested on hardware.
 
+![Web admin page: battery gauge, runtime, and settings cards](screenshots/web.png)
+
 > **⚠ One small soldering job is required.** The DevKitC-1's `USB` port doesn't power the UPS cable, and the UPS stays
 > completely silent without 5 V. You must close the **`USB-OTG` solder bridge** on the back of the board (details in step 1),
 > or use a powered OTG adapter instead.
@@ -33,6 +35,11 @@ A small ESP32-S3 gadget that plugs into the USB port of an **APC Back-UPS BX1600
 The board's `USB` port does **not** supply 5 V to the UPS by default, and the UPS stays silent without it (nothing appears in the log).
 Fix it one of two ways:
 - **Close the `USB-OTG` solder bridge** on the back of the DevKitC-1 (see Espressif's DevKitC-1 user guide for the pad location). This routes 5 V from the `COM`/`UART` port to the `USB` port. **This is what was done and tested** on the author's board. Power the board via the `COM`/`UART` port afterwards.
+
+![Back of the board: the USB-OTG pad bridged with a blob of solder, COM and USB ports at the bottom](screenshots/usb-otg-bridge.jpg)
+
+*The bridged pad is the small one labelled `USB-OTG`, just above the `USB` port. This board is a DevKitC-1-style clone (printed "ESP32-S3 2025-V1.4") with the ports labelled `COM` and `USB`.*
+
 - **No soldering:** use a USB-C OTG adapter that has a second USB-C charging input, powered from a phone charger. *(Untested.)*
 
 ## 2. Wiring
@@ -41,6 +48,8 @@ Fix it one of two ways:
  UPS (USB-B port) ──USB-A→B cable──► [USB-C→A-female adapter] ──► board port "USB"
  UPS (battery-backed outlet) ──► phone charger ──USB-C cable──► board port "UART"
 ```
+
+![The finished unit in a small case, mounted on the side of the UPS, with the UPS USB cable and a power cable attached](screenshots/installed.jpg)
 
 - Without the `USB-OTG` bridge (step 1) nothing will appear in the log when you plug the UPS in. That is the symptom of missing 5 V.
 - Use a **battery-backed** outlet on the UPS (not a surge-only one) for the charger, otherwise the board dies when the power does.
