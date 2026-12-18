@@ -13,7 +13,7 @@ cc -Wall test/test_hidparse.c -o /tmp/t && /tmp/t     # host test of the HID par
 ```
 - IDF's python env needs **Python 3.12** (system python was 3.15, too new): put
   `/opt/homebrew/opt/python@3.12/libexec/bin` first on PATH before `install.sh` / `export.sh`.
-- Not yet verified on hardware: nothing has talked to a real UPS. Treat USB behaviour as unproven.
+- Verified on hardware: BX1600MI-AZ enumerates and polling works (charge, runtime, AC present). Event firing on mains loss still to confirm.
 
 ## Layout
 - `main/main.c` - everything: NVS JSON config, WiFi (STA + fallback setup AP), web server, actions, USB polling.
@@ -46,7 +46,7 @@ cc -Wall test/test_hidparse.c -o /tmp/t && /tmp/t     # host test of the HID par
 - The known harmless build warning: missing `user_ctx` initializer in the `httpd_uri_t` table.
 
 ## Open items
-- First hardware run: confirm the descriptor log shows 0x66 / 0xD0 / 0x45 and that GET_REPORT works on both
-  feature and input types for the BX1600MI-AZ.
+- BX1600MI-AZ descriptor (745 B) reports: charge 0x66 id 0x0C, runtime 0x68 id 0x0F (seconds), AC 0xD0 id 0x13, below-limit 0x42 id 0x14,
+  charging/discharging/AC bits in id 0x16 (bits 0/1/2). Some usages repeat (ids 0x22, 0x23, 0x7A); first occurrence wins in `poll_ups`.
 - Webhook is single-attempt (no retry/backoff). No LWT on MQTT. No OTA (single-app large partition table).
-- If the UPS needs VBUS from the board, close the DevKitC-1 USB-OTG jumper.
+- **Hardware gotcha (confirmed):** the DevKitC-1 `USB` port gives no VBUS; the UPS never enumerates until the USB-OTG solder bridge is closed (or 5 V is injected via a powered OTG adapter). Symptom: zero USB log lines.

@@ -6,8 +6,13 @@ A small ESP32-S3 gadget that plugs into the USB port of an **APC Back-UPS BX1600
 - does something when the power goes out, comes back, or the battery gets low:
   call a **webhook**, publish to **MQTT**, and/or switch a **relay** (any combination, set in the web page)
 
-> **Status:** the firmware builds cleanly, but it has not yet been run against a real UPS.
-> Expect to do a first-run check (step 7). If something looks off, the serial log tells you exactly what the UPS reported.
+> **Status:** tested on a real BX1600MI-AZ with MQTT: the UPS is detected, battery %, runtime and mains status are read,
+> and `on_battery` / `mains_restored` events arrive when the mains plug is pulled and restored.
+> The webhook and relay actions are built but not yet tested on hardware.
+
+> **⚠ One small soldering job is required.** The DevKitC-1's `USB` port doesn't power the UPS cable, and the UPS stays
+> completely silent without 5 V. You must close the **`USB-OTG` solder bridge** on the back of the board (details in step 1),
+> or use a powered OTG adapter instead.
 
 ---
 
@@ -16,20 +21,19 @@ A small ESP32-S3 gadget that plugs into the USB port of an **APC Back-UPS BX1600
 | Part | Exactly what | Notes |
 |---|---|---|
 | UPS | **APC Back-UPS BX1600MI-AZ** | It has a square **USB-B** data port on the back. Other APC Back-UPS models with a USB data port probably work (they use the same USB "HID power device" protocol) but only this one is what the project targets. |
-| Board | **ESP32-S3-DevKitC-1** (Espressif), any memory variant (N8R2, N16R8 …) | It must be an **S3** (or S2). The classic ESP32, C3 and C6 **cannot** talk to a UPS: they have no USB host. It must have **two USB-C ports** labelled `UART` and `USB`. Single-port S3 boards make debugging painful; avoid them. Clones are fine if they have the same two ports. |
+| Board | **ESP32-S3-DevKitC-1** (Espressif), any memory variant (N8R2, N16R8 …) | It must be an **S3** (or S2). The classic ESP32, C3 and C6 **cannot** talk to a UPS: they have no USB host. It must have **two USB-C ports** labelled `UART` (some boards print `COM`) and `USB`. Single-port S3 boards make debugging painful; avoid them. Clones are fine if they have the same two ports. |
 | Cable 1 | **USB-A → USB-B** printer-style cable | Comes in the UPS box. Goes UPS ⇄ adapter below. |
 | Adapter | **USB-C male → USB-A female** "OTG" adapter (data-capable, not charge-only) | Plugs into the board's **`USB`** port; the Cable 1 plugs into it. |
 | Cable 2 | **USB-C → USB-A (or C)** *data* cable | Mac ⇄ board's **`UART`** port, for flashing. Many cheap cables are charge-only: if the Mac doesn't see the board, swap cable. |
 | Charger | Any 5 V USB phone charger + cable | Powers the board **from the UPS** so it keeps running in an outage. |
+| Soldering iron + solder | Basic one is fine | For the one-off `USB-OTG` bridge below. Skip if you use the powered-adapter alternative. |
 | *(optional)* Relay | 5 V relay module with **3.3 V-compatible input**, opto-isolated | Only if you want a relay action. See the safety note in step 8. |
 
-### Hardware mods
-**None are expected.** Do not cut or solder anything first. Try it as-is.
-
-Only if the UPS is never detected (step 7) and you have checked the cables: the board has a **USB-OTG solder bridge** on the back
-(see the DevKitC-1 user guide, "USB-OTG") that sends 5 V from the `UART` port to the `USB` port's VBUS. Closing it makes the board
-supply 5 V to the UPS port. The UPS is self-powered so this normally isn't needed.
-Only do this with the board powered via the `UART` port.
+### Hardware mod: required (verified)
+The board's `USB` port does **not** supply 5 V to the UPS by default, and the UPS stays silent without it (nothing appears in the log).
+Fix it one of two ways:
+- **Close the `USB-OTG` solder bridge** on the back of the DevKitC-1 (see Espressif's DevKitC-1 user guide for the pad location). This routes 5 V from the `COM`/`UART` port to the `USB` port. **This is what was done and tested** on the author's board. Power the board via the `COM`/`UART` port afterwards.
+- **No soldering:** use a USB-C OTG adapter that has a second USB-C charging input, powered from a phone charger. *(Untested.)*
 
 ## 2. Wiring
 
@@ -38,6 +42,7 @@ Only do this with the board powered via the `UART` port.
  UPS (battery-backed outlet) ──► phone charger ──USB-C cable──► board port "UART"
 ```
 
+- Without the `USB-OTG` bridge (step 1) nothing will appear in the log when you plug the UPS in. That is the symptom of missing 5 V.
 - Use a **battery-backed** outlet on the UPS (not a surge-only one) for the charger, otherwise the board dies when the power does.
 - Only one thing can read the UPS's USB port at a time: if another computer is running NUT, PowerChute, etc. on it, unplug that first.
 
@@ -77,7 +82,7 @@ The first build downloads one extra library (the USB HID driver) and takes a few
 ## 5. Flash
 
 1. Plug the board's **`UART`** port into the Mac.
-2. Find its name: `ls /dev/cu.usbserial* /dev/cu.usbmodem*`
+2. Find its name: `ls /dev/cu.usbserial* /dev/cu.usbmodem*` (on the author's board it appeared as `/dev/cu.usbmodemXXXX`)
 3. Flash and open the log (replace the port):
 
 ```bash
@@ -101,6 +106,18 @@ Events: `on_battery`, `mains_restored`, `low_battery` (plus `test`, from the **S
 - **MQTT**: broker like `mqtt://192.168.1.10:1883`. Publishes each event to `<topic>/event` and keeps `<topic>/state` (retained) updated every 30 s and on every event.
 - **Relay**: pick a GPIO (e.g. `4`; the page rejects pins the board needs for itself). The pin is switched on while on battery and off again when mains returns. Wire the relay module's `IN`→that GPIO, `VCC`→`5V`, `GND`→`GND`.
 
+## HTTP status API
+`GET http://<device-ip>/api/status` returns JSON. It uses the same login as the web page (HTTP basic auth, user `admin`, your web password); without it you get `401`.
+
+```bash
+curl -u admin:YOURPASSWORD http://192.168.0.16/api/status
+```
+```json
+{"usb":true,"battery_pct":100,"runtime_s":3014,"on_battery":false,"low_battery":false,"charging":false,
+ "ip":"192.168.0.16","uptime_s":1234,"wifi_rssi":-58,"mqtt_connected":true}
+```
+`battery_pct`, `runtime_s` and `charging` are omitted if the UPS didn't report them. `usb:false` means the UPS isn't connected. `mqtt_connected` appears only when an MQTT broker is configured.
+
 ## 7. First check with the real UPS
 
 1. Plug in the UPS (adapter on the board's `USB` port) and watch the log (`idf.py -p PORT monitor`). You should see a hex dump of the
@@ -117,7 +134,7 @@ Events: `on_battery`, `mains_restored`, `low_battery` (plus `test`, from the **S
 ### Troubleshooting
 | Symptom | Try |
 |---|---|
-| Page says "UPS not connected (USB)" and the log shows nothing about HID | Check the adapter is in the **`USB`** port (not `UART`), cable 1 is firmly in the UPS's USB-B port, and the adapter isn't charge-only. Last resort: the USB-OTG solder bridge (step 1). |
+| Page says "UPS not connected (USB)" and the log shows nothing about HID | Check the adapter is in the **`USB`** port (not `UART`), cable 1 is firmly in the UPS's USB-B port, and the adapter isn't charge-only. Check the 5 V fix from step 1 (solder bridge or powered adapter) is done. |
 | Descriptor prints but no `usage 0x..` lines | Copy the log from `HID report descriptor` onwards and open an issue / send it over: the parser needs adjusting for your unit. |
 | Battery % shows but never flips to ON BATTERY | `usage 0xD0` or `0x45` is missing from the log: same as above. |
 | Mac doesn't see the board | Use a different USB-C data cable; use the `UART` port. |

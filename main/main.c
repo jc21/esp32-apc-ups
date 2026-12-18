@@ -6,6 +6,7 @@
 #include "freertos/task.h"
 #include "freertos/queue.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "esp_system.h"
 #include "esp_event.h"
 #include "esp_netif.h"
@@ -82,6 +83,10 @@ static char *json_state(const char *ev, const ups_t *u) {
 typedef struct { char name[16]; ups_t s; } ev_t;
 static QueueHandle_t evq;
 static esp_mqtt_client_handle_t mqtt;
+static volatile bool mqtt_up;
+static void mqtt_ev(void *a, esp_event_base_t b, int32_t id, void *d) {
+    if (id == MQTT_EVENT_CONNECTED) mqtt_up = true; else if (id == MQTT_EVENT_DISCONNECTED) mqtt_up = false;
+}
 
 static void fire(const char *name) { ev_t e = {.s = ups}; strlcpy(e.name, name, sizeof e.name); xQueueSend(evq, &e, 0); }
 
@@ -138,7 +143,7 @@ static void hid_drv_cb(hid_host_device_handle_t h, const hid_host_driver_event_t
 }
 
 static void poll_ups(void) {
-    bool done[2][256] = {{0}}; int ok = 0;
+    bool done[2][256] = {{0}}; int ok = 0, ns = 0; int *seen[8];
     for (int i = 0; i < nflds; i++) {
         hfld_t *f = &flds[i]; int t = f->type == 3;
         if (done[t][f->id]) continue;
@@ -149,11 +154,18 @@ static void poll_ups(void) {
         const uint8_t *p = buf; size_t pl = len;
         if (f->id && pl && p[0] == f->id) { p++; pl--; } // numbered reports are prefixed with their id
         for (int j = 0; j < nflds; j++) {
-            uint32_t v; hfld_t *g = &flds[j];
-            if (g->id == f->id && g->type == f->type && hbits(p, pl, g->off, g->size, &v)) *slot(g->usage) = v;
+            uint32_t v; hfld_t *g = &flds[j]; int *sl = slot(g->usage);
+            if (g->id != f->id || g->type != f->type || !hbits(p, pl, g->off, g->size, &v)) continue;
+            bool dup = false; for (int k = 0; k < ns; k++) dup |= seen[k] == sl;
+            if (dup) continue;                       // descriptor lists some values twice: first one wins
+            if (ns < 8) seen[ns++] = sl;
+            *sl = v;
         }
     }
     ups.valid = ok > 0;
+    static char last[96]; char cur[96];
+    snprintf(cur, sizeof cur, "reports=%d charge=%d runtime=%d ac=%d charging=%d discharging=%d low=%d", ok, ups.charge, ups.runtime, ups.ac, ups.chg, ups.dis, ups.below);
+    if (strcmp(cur, last)) { strcpy(last, cur); ESP_LOGI(TAG, "%s", cur); }
 }
 
 static void evaluate(void) {
@@ -251,6 +263,9 @@ static esp_err_t h_index(httpd_req_t *req) {
 static esp_err_t h_status(httpd_req_t *req) {
     if (!auth(req)) return ESP_OK;
     char *j = json_state(NULL, &ups); cJSON *o = cJSON_Parse(j); free(j); cJSON_AddStringToObject(o, "ip", ip);
+    cJSON_AddNumberToObject(o, "uptime_s", (double)(esp_timer_get_time() / 1000000));
+    wifi_ap_record_t ap; if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) cJSON_AddNumberToObject(o, "wifi_rssi", ap.rssi);
+    if (mqtt) cJSON_AddBoolToObject(o, "mqtt_connected", mqtt_up);
     char *s = cJSON_PrintUnformatted(o); cJSON_Delete(o); return send_json(req, s);
 }
 static esp_err_t h_cfg_get(httpd_req_t *req) {
@@ -280,6 +295,18 @@ static esp_err_t h_cfg_post(httpd_req_t *req) {
     vTaskDelay(pdMS_TO_TICKS(500)); esp_restart();   // settings apply on boot
     return ESP_OK;
 }
+static esp_err_t h_test_mqtt(httpd_req_t *req) {  // independent of the UPS: publishes <topic>/test
+    if (!auth(req)) return ESP_OK;
+    cJSON *o = cJSON_CreateObject();
+    cJSON_AddBoolToObject(o, "configured", mqtt != NULL);
+    cJSON_AddBoolToObject(o, "connected", mqtt_up);
+    if (mqtt && mqtt_up) {
+        char t[96], m[64]; snprintf(t, sizeof t, "%s/test", cs("mqtt_topic")); snprintf(m, sizeof m, "{\"event\":\"test\",\"uptime_s\":%lld}", (long long)(esp_timer_get_time() / 1000000));
+        cJSON_AddBoolToObject(o, "published", esp_mqtt_client_publish(mqtt, t, m, 0, 1, 0) >= 0);
+        cJSON_AddStringToObject(o, "topic", t);
+    }
+    char *j = cJSON_PrintUnformatted(o); cJSON_Delete(o); return send_json(req, j);
+}
 static esp_err_t h_test(httpd_req_t *req) {
     if (!auth(req)) return ESP_OK;
     fire("test"); return httpd_resp_send(req, "{\"ok\":true}", HTTPD_RESP_USE_STRLEN);
@@ -288,8 +315,8 @@ static void web_start(void) {
     httpd_config_t c = HTTPD_DEFAULT_CONFIG(); c.stack_size = 6144; httpd_handle_t s;
     httpd_start(&s, &c);
     httpd_uri_t u[] = {{"/", HTTP_GET, h_index}, {"/api/status", HTTP_GET, h_status}, {"/api/config", HTTP_GET, h_cfg_get},
-                       {"/api/config", HTTP_POST, h_cfg_post}, {"/api/test", HTTP_POST, h_test}};
-    for (int i = 0; i < 5; i++) httpd_register_uri_handler(s, &u[i]);
+                       {"/api/config", HTTP_POST, h_cfg_post}, {"/api/test", HTTP_POST, h_test}, {"/api/test_mqtt", HTTP_POST, h_test_mqtt}};
+    for (int i = 0; i < 6; i++) httpd_register_uri_handler(s, &u[i]);
 }
 
 void app_main(void) {
@@ -303,7 +330,8 @@ void app_main(void) {
         esp_mqtt_client_config_t mc = {.broker.address.uri = cs("mqtt_uri"),
             .credentials.username = *cs("mqtt_user") ? cs("mqtt_user") : NULL,
             .credentials.authentication.password = *cs("mqtt_pass") ? cs("mqtt_pass") : NULL};
-        mqtt = esp_mqtt_client_init(&mc); esp_mqtt_client_start(mqtt);
+        mqtt = esp_mqtt_client_init(&mc);
+        esp_mqtt_client_register_event(mqtt, MQTT_EVENT_ANY, mqtt_ev, NULL); esp_mqtt_client_start(mqtt);
     }
     evq = xQueueCreate(8, sizeof(ev_t));
     xTaskCreate(act_task, "act", 6144, NULL, 4, NULL);

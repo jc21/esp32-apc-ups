@@ -1,40 +1,105 @@
-<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>APC UPS monitor</title>
-<style>body{font:15px system-ui;max-width:520px;margin:1em auto;padding:0 1em}fieldset{margin:1em 0}
-label{display:block;margin:.5em 0}input,select{width:100%;box-sizing:border-box;padding:.4em}
-#st{font-size:1.3em}.bad{color:#c00}.ok{color:#080}small{color:#666}</style></head><body>
-<h2>APC UPS monitor</h2>
-<div id="st">…</div><small id="meta"></small>
-<form id="f">
-<fieldset><legend>WiFi</legend>
-<label>SSID<input name="ssid"></label>
-<label>Password <small>(blank = keep)</small><input name="wifi_pass" type="password"></label></fieldset>
-<fieldset><legend>Webhook <small>(POST JSON; blank = off)</small></legend>
-<label>URL<input name="webhook_url" placeholder="https://…"></label></fieldset>
-<fieldset><legend>MQTT <small>(blank = off)</small></legend>
-<label>Broker URI<input name="mqtt_uri" placeholder="mqtt://192.168.1.10:1883"></label>
-<label>User<input name="mqtt_user"></label>
-<label>Password <small>(blank = keep)</small><input name="mqtt_pass" type="password"></label>
-<label>Topic prefix<input name="mqtt_topic"></label></fieldset>
-<fieldset><legend>Relay <small>(on while running on battery)</small></legend>
-<label>GPIO <small>(-1 = off)</small><input name="relay_gpio" type="number" min="-1" max="48"></label>
-<label>Active level<select name="relay_active_high"><option value="1">High</option><option value="0">Low</option></select></label></fieldset>
-<fieldset><legend>Web login <small>(user: admin)</small></legend>
-<label>New password <small>(blank = keep)</small><input name="web_pass" type="password"></label></fieldset>
-<button>Save &amp; reboot</button> <button type="button" id="t">Send test event</button>
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark"><title>APC UPS monitor</title>
+<style>
+:root{--bg:#f3f5f9;--card:#fff;--fg:#182033;--mut:#6b7488;--line:#e3e7ef;--acc:#3b6df0;--ok:#16a34a;--bad:#dc2626;--warn:#d97706;--r:14px}
+@media(prefers-color-scheme:dark){:root{--bg:#0e1320;--card:#171e30;--fg:#e8ecf6;--mut:#8f9ab3;--line:#26304a;--acc:#6e93ff;--ok:#34d27b;--bad:#ff6b6b;--warn:#f5a524}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:760px;margin:0 auto;padding:20px 16px 90px}
+h1{font-size:1.25rem;margin:4px 0 16px;display:flex;align-items:center;gap:10px}
+h1 i{width:10px;height:10px;border-radius:50%;background:var(--mut);display:inline-block}
+.card{background:var(--card);border:1px solid var(--line);border-radius:var(--r);padding:18px;margin-bottom:16px;box-shadow:0 1px 2px #0000000d}
+.card h2{font-size:.78rem;letter-spacing:.08em;text-transform:uppercase;color:var(--mut);margin:0 0 12px;font-weight:600}
+.card h2 span{text-transform:none;letter-spacing:0;font-weight:400}
+.hero{display:flex;align-items:center;gap:22px;flex-wrap:wrap}
+.ring{--p:0;--c:var(--mut);width:132px;height:132px;border-radius:50%;flex:none;display:grid;place-items:center;
+ background:conic-gradient(var(--c) calc(var(--p)*1%),var(--line) 0);transition:background .4s}
+.ring div{width:104px;height:104px;border-radius:50%;background:var(--card);display:grid;place-items:center;text-align:center}
+.ring b{font-size:1.9rem;line-height:1}.ring small{display:block;color:var(--mut);font-size:.72rem}
+.pill{display:inline-block;padding:4px 12px;border-radius:99px;font-weight:600;font-size:.85rem;background:var(--line);color:var(--mut)}
+.pill.ok{background:#16a34a22;color:var(--ok)}.pill.bad{background:#dc262622;color:var(--bad)}.pill.warn{background:#d9770622;color:var(--warn)}
+.big{font-size:1.5rem;font-weight:650;margin:8px 0 2px}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:10px;margin-top:16px}
+.stats div{background:var(--bg);border-radius:10px;padding:9px 12px}.stats span{display:block;color:var(--mut);font-size:.72rem}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:16px}.grid .card{margin:0}
+label{display:block;font-size:.82rem;color:var(--mut);margin:11px 0 0}
+input,select{width:100%;margin-top:4px;padding:9px 11px;font:inherit;color:var(--fg);background:var(--bg);border:1px solid var(--line);border-radius:9px}
+input:focus,select:focus{outline:2px solid var(--acc);outline-offset:-1px}
+button{font:inherit;font-weight:600;padding:9px 16px;border-radius:9px;border:1px solid var(--line);background:var(--card);color:var(--fg);cursor:pointer}
+button.p{background:var(--acc);border-color:var(--acc);color:#fff}button:hover{filter:brightness(1.07)}button:disabled{opacity:.6}
+.row{display:flex;align-items:center;gap:10px;margin-top:14px;flex-wrap:wrap}.row small{color:var(--mut)}
+.bar{position:fixed;left:0;right:0;bottom:0;background:var(--card);border-top:1px solid var(--line);padding:12px 16px}
+.bar div{max-width:760px;margin:0 auto;display:flex;gap:10px;justify-content:flex-end;flex-wrap:wrap}
+#toast{position:fixed;left:50%;top:16px;transform:translate(-50%,-90px);background:var(--fg);color:var(--bg);padding:10px 18px;border-radius:99px;transition:transform .3s;z-index:9}
+#toast.on{transform:translate(-50%,0)}
+</style></head><body><main>
+<h1><i id="dot"></i>APC UPS monitor</h1>
+
+<section class="card"><div class="hero">
+ <div class="ring" id="ring"><div><span><b id="pct">–</b><small>battery</small></span></div></div>
+ <div><span class="pill" id="pill">connecting…</span>
+  <div class="big" id="rt">–</div><small id="sub" style="color:var(--mut)">estimated runtime</small></div>
+</div>
+<div class="stats">
+ <div><span>Address</span><b id="ip">–</b></div><div><span>WiFi signal</span><b id="rssi">–</b></div>
+ <div><span>MQTT</span><b id="mq">–</b></div><div><span>Uptime</span><b id="up">–</b></div>
+</div></section>
+
+<form id="f"><div class="grid">
+<section class="card"><h2>WiFi</h2>
+ <label>Network name (SSID)<input name="ssid" autocomplete="off"></label>
+ <label>Password <small>(blank = keep)</small><input name="wifi_pass" type="password" autocomplete="new-password"></label></section>
+
+<section class="card"><h2>Webhook <span>· blank = off</span></h2>
+ <label>POST URL<input name="webhook_url" placeholder="https://…"></label>
+ <div class="row"><button type="button" id="t">Send test event</button><small>also triggers MQTT &amp; the webhook</small></div></section>
+
+<section class="card"><h2>MQTT <span>· blank = off</span></h2>
+ <label>Broker URI<input name="mqtt_uri" placeholder="mqtt://192.168.1.10:1883"></label>
+ <label>User<input name="mqtt_user" autocomplete="off"></label>
+ <label>Password <small>(blank = keep)</small><input name="mqtt_pass" type="password" autocomplete="new-password"></label>
+ <label>Topic prefix<input name="mqtt_topic"></label>
+ <div class="row"><button type="button" id="tm">Send test MQTT message</button><small id="tmr"></small></div>
+ <small style="color:var(--mut)">Works without the UPS. Save &amp; reboot after changing broker settings.</small></section>
+
+<section class="card"><h2>Relay <span>· on while on battery</span></h2>
+ <label>GPIO <small>(-1 = off)</small><input name="relay_gpio" type="number" min="-1" max="48"></label>
+ <label>Active level<select name="relay_active_high"><option value="1">High</option><option value="0">Low</option></select></label></section>
+
+<section class="card"><h2>Web login <span>· user: admin</span></h2>
+ <label>New password <small>(blank = keep)</small><input name="web_pass" type="password" autocomplete="new-password"></label></section>
+</div>
+<div class="bar"><div><small id="hint" style="align-self:center;color:var(--mut)">Changes apply after a reboot.</small><button type="submit" class="p" id="save">Save &amp; reboot</button></div></div>
 </form>
+</main><div id="toast"></div>
 <script>
 const $=s=>document.querySelector(s),f=$('#f');
+const toast=m=>{const t=$('#toast');t.textContent=m;t.className='on';clearTimeout(toast.h);toast.h=setTimeout(()=>t.className='',3500)};
 fetch('/api/config').then(r=>r.json()).then(c=>{for(const k in c)if(f[k])f[k].value=c[k]});
-f.onsubmit=async e=>{e.preventDefault();const o={};
+f.onsubmit=async e=>{e.preventDefault();const o={},b=$('#save');
  for(const el of f.elements)if(el.name)o[el.name]=el.type=='number'||el.name=='relay_active_high'?+el.value:el.value;
- const r=await fetch('/api/config',{method:'POST',body:JSON.stringify(o)});
- alert(r.ok?'Saved. Device is rebooting.':'Error: '+await r.text())};
-$('#t').onclick=()=>fetch('/api/test',{method:'POST'});
-async function tick(){try{const s=await (await fetch('/api/status')).json();
- $('#st').innerHTML=!s.usb?'<span class=bad>UPS not connected (USB)</span>':
-  (s.on_battery?'<span class=bad>ON BATTERY</span>':'<span class=ok>Mains OK</span>')+
-  ' &middot; '+(s.battery_pct??'?')+'%'+(s.runtime_s!=null?' &middot; '+Math.round(s.runtime_s/60)+' min left':'')+(s.low_battery?' <span class=bad>LOW</span>':'');
- $('#meta').textContent='IP '+s.ip}catch(e){$('#st').textContent='offline'}}
+ b.disabled=true;
+ try{const r=await fetch('/api/config',{method:'POST',body:JSON.stringify(o)});
+  toast(r.ok?'Saved. Device is rebooting…':'Error: '+await r.text())}catch(x){toast('Request failed')}
+ setTimeout(()=>b.disabled=false,4000)};
+$('#t').onclick=()=>fetch('/api/test',{method:'POST'}).then(()=>toast('Test event sent'));
+$('#tm').onclick=async()=>{const o=$('#tmr');o.textContent='…';try{const r=await(await fetch('/api/test_mqtt',{method:'POST'})).json();
+ o.textContent=!r.configured?'No broker saved yet':!r.connected?'Not connected to broker (check URI/login, then save & reboot)':r.published?'Sent to '+r.topic:'Publish failed'}catch(e){o.textContent='Request failed'}};
+const dur=s=>s>=86400?Math.floor(s/86400)+'d '+Math.floor(s%86400/3600)+'h':s>=3600?Math.floor(s/3600)+'h '+Math.floor(s%3600/60)+'m':Math.floor(s/60)+'m';
+function set(pill,cls,txt){pill.className='pill '+cls;pill.textContent=txt}
+async function tick(){try{const s=await(await fetch('/api/status')).json();
+ const ring=$('#ring'),p=s.battery_pct;
+ $('#dot').style.background='var(--ok)';
+ $('#pct').textContent=p!=null?p+'%':'–';
+ ring.style.setProperty('--p',p||0);
+ ring.style.setProperty('--c',!s.usb?'var(--mut)':s.low_battery||p<20?'var(--bad)':s.on_battery||p<50?'var(--warn)':'var(--ok)');
+ if(!s.usb){set($('#pill'),'warn','UPS not connected (USB)');$('#rt').textContent='–'}
+ else{set($('#pill'),s.on_battery?'bad':'ok',s.on_battery?'On battery':s.charging?'Mains OK · charging':'Mains OK');
+  $('#rt').textContent=s.runtime_s!=null?dur(s.runtime_s)+' remaining':'–'}
+ $('#sub').textContent=s.low_battery?'Battery low':'estimated runtime';
+ $('#ip').textContent=s.ip||'–';$('#rssi').textContent=s.wifi_rssi!=null?s.wifi_rssi+' dBm':'–';
+ $('#mq').textContent=s.mqtt_connected==null?'off':s.mqtt_connected?'connected':'disconnected';
+ $('#up').textContent=s.uptime_s!=null?dur(s.uptime_s):'–'
+}catch(e){$('#dot').style.background='var(--bad)';set($('#pill'),'bad','Device offline')}}
 tick();setInterval(tick,2000);
 </script></body></html>
