@@ -7,6 +7,7 @@
 #include "freertos/queue.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "esp_ota_ops.h"
 #include "esp_system.h"
 #include "esp_event.h"
 #include "esp_netif.h"
@@ -72,7 +73,7 @@ static char *json_state(const char *ev, const ups_t *u) {
     if (ev) cJSON_AddStringToObject(o, "event", ev);
     cJSON_AddBoolToObject(o, "usb", u->valid);
     if (u->charge >= 0) cJSON_AddNumberToObject(o, "battery_pct", u->charge);
-    if (u->runtime >= 0) cJSON_AddNumberToObject(o, "runtime_s", u->runtime);
+    if (u->runtime >= 0) { cJSON_AddNumberToObject(o, "runtime_s", u->runtime); cJSON_AddNumberToObject(o, "runtime_m", u->runtime / 60); }
     cJSON_AddBoolToObject(o, "on_battery", on_batt(u));
     cJSON_AddBoolToObject(o, "low_battery", u->below == 1);
     if (u->chg >= 0) cJSON_AddBoolToObject(o, "charging", u->chg == 1);
@@ -180,6 +181,9 @@ static void evaluate(void) {
     if (c_low >= 2) { cur_low = low; c_low = 0; if (low) fire("low_battery"); }
 }
 
+static void confirm_task(void *a) {   // bad OTA image that crashes before this -> bootloader rolls back to the old one
+    vTaskDelay(pdMS_TO_TICKS(20000)); esp_ota_mark_app_valid_cancel_rollback(); vTaskDelete(NULL);
+}
 static void ups_task(void *a) {
     int tick = 0;
     for (;;) {
@@ -242,6 +246,13 @@ static void wifi_start(void) {
 /* ---------- web UI ---------- */
 extern const char index_start[] asm("_binary_index_html_start");
 extern const char index_end[] asm("_binary_index_html_end");
+extern const char settings_start[] asm("_binary_settings_html_start");
+extern const char settings_end[] asm("_binary_settings_html_end");
+extern const char style_start[] asm("_binary_style_css_start");
+extern const char style_end[] asm("_binary_style_css_end");
+typedef struct { const char *type, *s, *e; } asset_t;
+static const asset_t A_INDEX = {"text/html", index_start, index_end}, A_SETTINGS = {"text/html", settings_start, settings_end},
+                     A_STYLE = {"text/css", style_start, style_end};
 
 static bool auth(httpd_req_t *req) {   // HTTP basic auth, user "admin"
     char want[96] = "Basic ", cred[64], got[128]; size_t n;
@@ -256,13 +267,16 @@ static bool auth(httpd_req_t *req) {   // HTTP basic auth, user "admin"
 static esp_err_t send_json(httpd_req_t *req, char *s) {
     httpd_resp_set_type(req, "application/json"); httpd_resp_send(req, s, HTTPD_RESP_USE_STRLEN); free(s); return ESP_OK;
 }
-static esp_err_t h_index(httpd_req_t *req) {
+static esp_err_t h_asset(httpd_req_t *req) {   // user_ctx = asset_t; the -1 drops the NUL EMBED_TXTFILES appends
     if (!auth(req)) return ESP_OK;
-    httpd_resp_set_type(req, "text/html"); return httpd_resp_send(req, index_start, index_end - index_start - 1);
+    const asset_t *a = req->user_ctx;
+    httpd_resp_set_type(req, a->type); return httpd_resp_send(req, a->s, a->e - a->s - 1);
 }
 static esp_err_t h_status(httpd_req_t *req) {
     if (!auth(req)) return ESP_OK;
     char *j = json_state(NULL, &ups); cJSON *o = cJSON_Parse(j); free(j); cJSON_AddStringToObject(o, "ip", ip);
+    const esp_app_desc_t *d = esp_ota_get_app_description();
+    char fw[96]; snprintf(fw, sizeof fw, "%s (%s %s)", d->version, d->date, d->time); cJSON_AddStringToObject(o, "fw", fw); cJSON_AddStringToObject(o, "version", d->version);
     cJSON_AddNumberToObject(o, "uptime_s", (double)(esp_timer_get_time() / 1000000));
     wifi_ap_record_t ap; if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) cJSON_AddNumberToObject(o, "wifi_rssi", ap.rssi);
     if (mqtt) cJSON_AddBoolToObject(o, "mqtt_connected", mqtt_up);
@@ -295,6 +309,34 @@ static esp_err_t h_cfg_post(httpd_req_t *req) {
     vTaskDelay(pdMS_TO_TICKS(500)); esp_restart();   // settings apply on boot
     return ESP_OK;
 }
+static esp_err_t bad(httpd_req_t *req, const char *msg) {
+    httpd_resp_set_status(req, "400 Bad Request"); return httpd_resp_send(req, msg, HTTPD_RESP_USE_STRLEN);
+}
+// POST raw .bin body. ponytail: no image signing - anyone with the web password can flash; add secure boot/signature check if exposed beyond the LAN.
+static esp_err_t h_ota(httpd_req_t *req) {
+    if (!auth(req)) return ESP_OK;
+    const esp_partition_t *part = esp_ota_get_next_update_partition(NULL);
+    if (!part || !req->content_len || req->content_len > part->size) return bad(req, "bad size");
+    esp_ota_handle_t h;
+    if (esp_ota_begin(part, req->content_len, &h) != ESP_OK) return bad(req, "cannot start update");
+    char *buf = malloc(4096); if (!buf) { esp_ota_abort(h); return bad(req, "out of memory"); }
+    size_t left = req->content_len; int stalls = 0; esp_err_t err = ESP_OK; bool first = true;
+    while (left > 0 && err == ESP_OK) {
+        int r = httpd_req_recv(req, buf, left < 4096 ? left : 4096);
+        if (r == HTTPD_SOCK_ERR_TIMEOUT && ++stalls < 5) continue;
+        if (r <= 0) { err = ESP_FAIL; break; }
+        stalls = 0;
+        if (first && (uint8_t)buf[0] != 0xE9) { err = ESP_ERR_INVALID_ARG; break; }   // not an ESP image
+        first = false; err = esp_ota_write(h, buf, r); left -= r;
+    }
+    free(buf);
+    if (err != ESP_OK) { esp_ota_abort(h); ESP_LOGW(TAG, "ota failed: %s", esp_err_to_name(err)); return bad(req, "upload failed or not a firmware image"); }
+    if (esp_ota_end(h) != ESP_OK || esp_ota_set_boot_partition(part) != ESP_OK) return bad(req, "image rejected (wrong chip or corrupt)");
+    ESP_LOGI(TAG, "ota ok, rebooting into %s", part->label);
+    httpd_resp_send(req, "{\"ok\":true}", HTTPD_RESP_USE_STRLEN);
+    vTaskDelay(pdMS_TO_TICKS(500)); esp_restart();
+    return ESP_OK;
+}
 static esp_err_t h_test_mqtt(httpd_req_t *req) {  // independent of the UPS: publishes <topic>/test
     if (!auth(req)) return ESP_OK;
     cJSON *o = cJSON_CreateObject();
@@ -312,11 +354,11 @@ static esp_err_t h_test(httpd_req_t *req) {
     fire("test"); return httpd_resp_send(req, "{\"ok\":true}", HTTPD_RESP_USE_STRLEN);
 }
 static void web_start(void) {
-    httpd_config_t c = HTTPD_DEFAULT_CONFIG(); c.stack_size = 6144; httpd_handle_t s;
+    httpd_config_t c = HTTPD_DEFAULT_CONFIG(); c.stack_size = 6144; c.max_uri_handlers = 12; c.recv_wait_timeout = 10; httpd_handle_t s;
     httpd_start(&s, &c);
-    httpd_uri_t u[] = {{"/", HTTP_GET, h_index}, {"/api/status", HTTP_GET, h_status}, {"/api/config", HTTP_GET, h_cfg_get},
-                       {"/api/config", HTTP_POST, h_cfg_post}, {"/api/test", HTTP_POST, h_test}, {"/api/test_mqtt", HTTP_POST, h_test_mqtt}};
-    for (int i = 0; i < 6; i++) httpd_register_uri_handler(s, &u[i]);
+    httpd_uri_t u[] = {{"/", HTTP_GET, h_asset, (void *)&A_INDEX}, {"/settings", HTTP_GET, h_asset, (void *)&A_SETTINGS}, {"/style.css", HTTP_GET, h_asset, (void *)&A_STYLE}, {"/api/status", HTTP_GET, h_status}, {"/api/config", HTTP_GET, h_cfg_get},
+                       {"/api/config", HTTP_POST, h_cfg_post}, {"/api/test", HTTP_POST, h_test}, {"/api/test_mqtt", HTTP_POST, h_test_mqtt}, {"/api/ota", HTTP_POST, h_ota}};
+    for (int i = 0; i < 9; i++) httpd_register_uri_handler(s, &u[i]);
 }
 
 void app_main(void) {
@@ -343,4 +385,5 @@ void app_main(void) {
     hid_host_driver_config_t hc = {.create_background_task = true, .task_priority = 5, .stack_size = 4096, .core_id = 0,
                                    .callback = hid_drv_cb, .callback_arg = NULL};
     ESP_ERROR_CHECK(hid_host_install(&hc));
+    xTaskCreate(confirm_task, "ota_ok", 2048, NULL, 1, NULL);
 }
